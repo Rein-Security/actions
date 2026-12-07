@@ -1,0 +1,136 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Rein branch convention: type/KEY-123-short-desc. Inlined because a public repo cannot call private reusable workflows.
+  branch-name:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate branch name
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          if [[ "$BRANCH" =~ ^(revert-|release-please|dependabot) ]]; then echo "exempt branch"; exit 0; fi
+          if [[ ! "$BRANCH" =~ ^(feat|fix|chore|docs|refactor|test|style|perf)/[A-Z]+-[0-9]+-[a-z0-9-]+$ ]]; then
+            echo "::error::branch '$BRANCH' must look like type/KEY-123-short-desc with an UPPERCASE ticket key"; exit 1
+          fi
+
+  test:
+    runs-on: ubuntu-latest
+    # The update action lives in update/
+    defaults:
+      run:
+        working-directory: update
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: update/package-lock.json
+
+      - run: npm ci
+
+      # Unit tests against the mock registry, source entrypoint
+      - run: npm test
+
+      # The committed bundle must match the source
+      - run: npm run build
+      - name: Check dist is up to date
+        run: |
+          if ! git diff --quiet -- dist; then
+            echo "::error::dist/ is stale. Run 'npm run build' and commit the result."; git --no-pager diff --stat -- dist; exit 1
+          fi
+
+      # Same tests, but through the bundle the runner actually executes
+      - run: npm test
+        env:
+          ACTION_ENTRY: dist/index.js
+
+      - name: actionlint
+        working-directory: .
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color .github/workflows/*.yaml update/examples/argocd.yaml update/examples/chart-in-git.yaml update/examples/pulumi.yaml update/examples/helm.yaml update/examples/rein-injector-argocd.yaml update/examples/rein-injector-helm.yaml
+
+  # The registry credential lives in the "integration" environment, which only main can use,
+  # so the integration job never runs for pull requests or forks.
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      run-integration: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          ON_MAIN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        run: |
+          if [[ "$ON_MAIN" != "true" ]]; then echo "::notice::not on main, integration test skipped"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  integration:
+    needs: [test, preflight]
+    if: needs.preflight.outputs.run-integration == 'true'
+    runs-on: ubuntu-latest
+    environment: integration
+    steps:
+      # Skip cleanly until the environment holds the credential
+      - id: secret
+        env:
+          HAS_SECRET: ${{ secrets.HARBOR_ROBOT_PASSWORD != '' }}
+        run: |
+          if [[ "$HAS_SECRET" != "true" ]]; then echo "::warning::HARBOR_ROBOT_PASSWORD not set in the integration environment, integration test skipped"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - if: steps.secret.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Case 1: an old version is pinned, so an update must be reported
+      - id: outdated
+        if: steps.secret.outputs.run == 'true'
+        uses: ./update
+        with:
+          channel: stable
+          registry: hub.reinsec.app
+          current-version: "0.0.1"
+          registry-username: ${{ secrets.HARBOR_ROBOT_USERNAME }}
+          registry-password: ${{ secrets.HARBOR_ROBOT_PASSWORD }}
+          pull-chart: "true"
+
+      - name: Assert update reported
+        if: steps.secret.outputs.run == 'true'
+        env:
+          CHANGED: ${{ steps.outdated.outputs.changed }}
+          TARGET: ${{ steps.outdated.outputs.target-version }}
+          FILE: ${{ steps.outdated.outputs.chart-file }}
+        run: |
+          [[ "$CHANGED" == "true" ]] || { echo "::error::expected changed=true, got $CHANGED"; exit 1; }
+          [[ "$TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::target '$TARGET' is not a stable semver"; exit 1; }
+          [[ -s "$FILE" ]] || { echo "::error::chart file '$FILE' missing"; exit 1; }
+          tar -tzf "$FILE" | grep -q '^valley/Chart.yaml$' || { echo "::error::'$FILE' is not a valley chart"; exit 1; }
+
+      # Case 2: already on the target, so nothing must be reported
+      - id: current
+        if: steps.secret.outputs.run == 'true'
+        uses: ./update
+        with:
+          channel: stable
+          registry: hub.reinsec.app
+          current-version: ${{ steps.outdated.outputs.target-version }}
+          registry-username: ${{ secrets.HARBOR_ROBOT_USERNAME }}
+          registry-password: ${{ secrets.HARBOR_ROBOT_PASSWORD }}
+
+      - name: Assert no update reported
+        if: steps.secret.outputs.run == 'true'
+        env:
+          CHANGED: ${{ steps.current.outputs.changed }}
+        run: |
+          [[ "$CHANGED" == "false" ]] || { echo "::error::expected changed=false, got $CHANGED"; exit 1; }
